@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gceme-frontend
+  labels:
+    app: gceme
+    role: frontend
+  annotations:
+    kubernetes.io/change-cause: "CHANGE_CAUSE_PLACEHOLDER"
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: gceme
+      role: frontend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: gceme
+        role: frontend
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: frontend
+          image: gceme:placeholder          # replaced by scripts/deploy.sh
+          imagePullPolicy: IfNotPresent
+          # Non-root container, so it listens on 8080; the Service exposes port 80.
+          args:
+            - "-frontend=true"
+            - "-backend-service=http://gceme-backend:8080"
+            - "-port=8080"
+          ports:
+            - name: http
+              containerPort: 8080
+          # Readiness checks the backend too (/healthz); liveness only checks the
+          # process itself (/version) so a backend outage does not restart frontends.
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: {path: /version, port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

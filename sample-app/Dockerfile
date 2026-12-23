@@ -1,19 +1,33 @@
-# Copyright 2015 Google Inc. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# syntax=docker/dockerfile:1
+# Multi-stage build: compile a static binary, ship it on a distroless non-root base.
+# Replaces the original single-stage golang:1.10 image (root user, full Go toolchain).
+#   docker build -t gceme:dev ci/sample-app      (run from the repo root)
 
-FROM golang:1.10
-WORKDIR /go/src/app
+ARG GO_VERSION=1.27
+
+FROM golang:${GO_VERSION}-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN go install -v
-CMD ["app"]
+ARG VERSION=dev
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath \
+      -ldflags="-s -w -X main.version=${VERSION}" \
+      -o /out/app .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+ARG VERSION=dev
+ARG GIT_SHA=unknown
+ARG BUILD_URL=unknown
+LABEL org.opencontainers.image.title="gceme" \
+      org.opencontainers.image.description="gceme sample app (frontend/backend)" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.url="${BUILD_URL}" \
+      org.opencontainers.image.licenses="Apache-2.0"
+COPY --from=build /out/app /app
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/app"]

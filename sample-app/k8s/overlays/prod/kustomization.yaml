@@ -1,0 +1,26 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gceme-prod
+resources:
+  - ../../base
+labels:
+  - pairs:
+      environment: prod
+    includeSelectors: false
+    includeTemplates: true
+patches:
+  - target: {kind: Service, name: gceme-frontend}
+    patch: |-
+      - op: replace
+        path: /spec/ports/0/nodePort
+        value: 30090
+  - target: {kind: Deployment, name: gceme-frontend}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+  - target: {kind: Deployment, name: gceme-backend}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2

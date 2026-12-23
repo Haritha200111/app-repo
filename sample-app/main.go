@@ -17,14 +17,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"html/template"
-	"io/ioutil"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
+	"time"
 
 	"cloud.google.com/go/compute/metadata"
 )
@@ -43,7 +45,32 @@ type Instance struct {
 	Error      string
 }
 
-const version string = "1.0.0"
+// version is a variable (not a constant) so the CI pipeline can stamp the
+// image tag into the binary: go build -ldflags "-X main.version=<tag>".
+var version = "1.0.0"
+
+// metadataSource wraps the GCE metadata calls so unit tests can replace them.
+type metadataSource struct {
+	OnGCE        func() bool
+	InstanceID   func(context.Context) (string, error)
+	Zone         func(context.Context) (string, error)
+	InstanceName func(context.Context) (string, error)
+	Hostname     func(context.Context) (string, error)
+	ProjectID    func(context.Context) (string, error)
+	InternalIP   func(context.Context) (string, error)
+	ExternalIP   func(context.Context) (string, error)
+}
+
+var gce = metadataSource{
+	OnGCE:        metadata.OnGCE,
+	InstanceID:   metadata.InstanceIDWithContext,
+	Zone:         metadata.ZoneWithContext,
+	InstanceName: metadata.InstanceNameWithContext,
+	Hostname:     metadata.HostnameWithContext,
+	ProjectID:    metadata.ProjectIDWithContext,
+	InternalIP:   metadata.InternalIPWithContext,
+	ExternalIP:   metadata.ExternalIPWithContext,
+}
 
 func main() {
 	showversion := flag.Bool("version", false, "display version")
@@ -57,94 +84,115 @@ func main() {
 		return
 	}
 
-	http.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s\n", version)
-	})
-
+	var handler http.Handler
 	if *frontend {
-		frontendMode(*port, *backend)
+		log.Println("Operating in frontend mode...")
+		handler = newFrontendHandler(*backend)
 	} else {
-		backendMode(*port)
+		log.Println("Operating in backend mode...")
+		handler = newBackendHandler()
 	}
 
+	// http.Server with timeouts instead of bare http.ListenAndServe (gosec G114).
+	srv := &http.Server{
+		Addr:              fmt.Sprintf(":%v", *port),
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
 }
 
-func backendMode(port int) {
-	log.Println("Operating in backend mode...")
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+func versionHandler(w http.ResponseWriter, r *http.Request) {
+	fmt.Fprintf(w, "%s\n", version)
+}
+
+// newBackendHandler returns the backend routes (previously registered inside
+// backendMode on the global mux, which made them impossible to unit test).
+func newBackendHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", versionHandler)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		i := newInstance()
 		raw, _ := httputil.DumpRequest(r, true)
 		i.LBRequest = string(raw)
 		resp, _ := json.Marshal(i)
 		fmt.Fprintf(w, "%s", resp)
 	})
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	log.Fatal(http.ListenAndServe(fmt.Sprintf(":%v", port), nil))
-
+	return mux
 }
 
-func frontendMode(port int, backendURL string) {
-	log.Println("Operating in frontend mode...")
+// newFrontendHandler returns the frontend routes.
+func newFrontendHandler(backendURL string) http.Handler {
 	tpl := template.Must(template.New("out").Parse(html))
+	client := &http.Client{Timeout: 5 * time.Second}
 
-	transport := http.Transport{DisableKeepAlives: false}
-	client := &http.Client{Transport: &transport}
-	req, _ := http.NewRequest(
-		"GET",
-		backendURL,
-		nil,
-	)
-	req.Close = false
+	// Build a new request for every call: the original shared one *http.Request
+	// between concurrent handlers, which net/http does not allow.
+	callBackend := func(r *http.Request) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, backendURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		return client.Do(req)
+	}
 
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/version", versionHandler)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		i := &Instance{}
-		resp, err := client.Do(req)
+		resp, err := callBackend(r)
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, "Error: %s\n", err.Error())
 			return
 		}
 		defer resp.Body.Close()
-		body, err := ioutil.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprintf(w, "Error: %s\n", err.Error())
 			return
 		}
-		err = json.Unmarshal([]byte(body), i)
+		err = json.Unmarshal(body, i)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprintf(w, "Error: %s\n", err.Error())
 			return
 		}
-		tpl.Execute(w, i)
+		if err := tpl.Execute(w, i); err != nil {
+			log.Printf("render template: %v", err)
+		}
 	})
 
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		resp, err := client.Do(req)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		resp, err := callBackend(r)
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, "Backend could not be connected to: %s", err.Error())
 			return
 		}
 		defer resp.Body.Close()
-		ioutil.ReadAll(resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		w.WriteHeader(http.StatusOK)
 	})
-	log.Fatal(http.ListenAndServe(fmt.Sprintf(":%v", port), nil))
+	return mux
 }
 
 type assigner struct {
 	err error
 }
 
-func (a *assigner) assign(getVal func() (string, error)) string {
+func (a *assigner) assign(ctx context.Context, getVal func(context.Context) (string, error)) string {
 	if a.err != nil {
 		return ""
 	}
-	s, err := getVal()
+	s, err := getVal(ctx)
 	if err != nil {
 		a.err = err
 	}
@@ -153,19 +201,20 @@ func (a *assigner) assign(getVal func() (string, error)) string {
 
 func newInstance() *Instance {
 	var i = new(Instance)
-	if !metadata.OnGCE() {
+	if !gce.OnGCE() {
 		i.Error = "Not running on GCE"
 		return i
 	}
 
+	ctx := context.Background()
 	a := &assigner{}
-	i.Id = a.assign(metadata.InstanceID)
-	i.Zone = a.assign(metadata.Zone)
-	i.Name = a.assign(metadata.InstanceName)
-	i.Hostname = a.assign(metadata.Hostname)
-	i.Project = a.assign(metadata.ProjectID)
-	i.InternalIP = a.assign(metadata.InternalIP)
-	i.ExternalIP = a.assign(metadata.ExternalIP)
+	i.Id = a.assign(ctx, gce.InstanceID)
+	i.Zone = a.assign(ctx, gce.Zone)
+	i.Name = a.assign(ctx, gce.InstanceName)
+	i.Hostname = a.assign(ctx, gce.Hostname)
+	i.Project = a.assign(ctx, gce.ProjectID)
+	i.InternalIP = a.assign(ctx, gce.InternalIP)
+	i.ExternalIP = a.assign(ctx, gce.ExternalIP)
 	i.Version = version
 
 	if a.err != nil {
