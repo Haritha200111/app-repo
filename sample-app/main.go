@@ -202,7 +202,7 @@ func (a *assigner) assign(ctx context.Context, getVal func(context.Context) (str
 func newInstance() *Instance {
 	var i = new(Instance)
 	if !gce.OnGCE() {
-		i.Error = "Not running on GCE"
+		i.Error = "Not running on GCE "
 		return i
 	}
 
