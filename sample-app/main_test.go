@@ -25,7 +25,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
 	// "cloud.google.com/go/compute/metadata"
 )
 
