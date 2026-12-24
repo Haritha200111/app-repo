@@ -26,7 +26,7 @@ import (
 	"strings"
 	"testing"
 
-	"cloud.google.com/go/compute/metadata"
+	// "cloud.google.com/go/compute/metadata"
 )
 
 // Original test, unchanged.
